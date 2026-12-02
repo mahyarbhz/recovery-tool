@@ -85,7 +85,7 @@ jobs:
       - name: Verify all native extensions are Universal2
         run: |
           python -c "import cramjam, psutil, PySide6.QtWidgets; print('Imports OK')"
-          find .venv -name "*.so" -exec lipo -archs {} +
+          find .venv -name "*.so" -exec sh -c 'for f; do echo "$f: $(lipo -archs "$f")"; done' _ {} +
 
       - name: Run automated test suite
         run: pytest -v
