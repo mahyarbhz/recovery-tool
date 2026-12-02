@@ -1,0 +1,141 @@
+name: Build recovery-tool (Windows & macOS Universal2)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run automated test suite
+        run: pytest -v
+
+      - name: Build standalone recovery-tool.exe
+        run: python scripts/build.py
+
+      - name: Smoke-test compiled recovery-tool.exe
+        shell: pwsh
+        run: |
+          python -c "import subprocess; subprocess.run([r'.\dist\recovery-tool.exe', '--smoke-test'], check=True); subprocess.run([r'.\dist\recovery-tool.exe', '--list-profiles'], check=True)"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-tool-windows-x64
+          path: dist/recovery-tool.exe
+
+  build-macos:
+    name: Build macOS (Universal2 arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install official Python.org Universal2 Python 3.13
+        run: |
+          PYTHON_VERSION="3.13.2"
+          PKG_NAME="python-${PYTHON_VERSION}-macos11.pkg"
+          curl -fsSL "https://www.python.org/ftp/python/${PYTHON_VERSION}/${PKG_NAME}" -o "/tmp/${PKG_NAME}"
+          sudo installer -pkg "/tmp/${PKG_NAME}" -target /
+          rm -f "/tmp/${PKG_NAME}"
+          /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 -m venv .venv
+          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Universal2 Python interpreter
+        run: |
+          python --version
+          lipo -archs "$(python -c 'import sys; print(sys.executable)')"
+
+      - name: Install Universal2 dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "PySide6-Essentials>=6.7.0" "cramjam>=2.8.0" "pytest>=8.0.0" "pyinstaller>=6.10.0"
+          # Ensure cramjam uses its universal2 wheel even on arm64 runners
+          CRAMJAM_SO="$(python -c 'import glob, os, cramjam; p = os.path.dirname(cramjam.__file__); print(glob.glob(os.path.join(p, "*.so"))[0])')"
+          if ! lipo -archs "$CRAMJAM_SO" | grep -q "x86_64"; then
+            pip download --dest /tmp/cramjam_whl --no-deps --only-binary=:all: \
+              --platform macosx_10_12_universal2 --platform macosx_11_0_universal2 "cramjam>=2.8.0"
+            pip install --force-reinstall --no-deps /tmp/cramjam_whl/*.whl
+          fi
+          # psutil only ships single-arch macOS wheels, so build it as universal2 from source
+          ARCHFLAGS="-arch x86_64 -arch arm64" pip install --no-binary psutil "psutil>=5.9.0"
+
+      - name: Verify all native extensions are Universal2
+        run: |
+          python -c "import cramjam, psutil, PySide6.QtWidgets; print('Imports OK')"
+          find .venv -name "*.so" -exec lipo -archs {} +
+
+      - name: Run automated test suite
+        run: pytest -v
+
+      - name: Build Universal2 .app and .dmg
+        run: python scripts/build.py --dmg --target-arch universal2
+
+      - name: Verify Universal2 app bundle slices and smoke test
+        run: |
+          ARCHS="$(lipo -archs dist/recovery-tool.app/Contents/MacOS/recovery-tool)"
+          echo "App executable architectures: ${ARCHS}"
+          echo "${ARCHS}" | grep -q "x86_64"
+          echo "${ARCHS}" | grep -q "arm64"
+          ./dist/recovery-tool.app/Contents/MacOS/recovery-tool --smoke-test
+          ./dist/recovery-tool.app/Contents/MacOS/recovery-tool --list-profiles
+
+      - name: Zip .app bundle for convenience
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent recovery-tool.app recovery-tool-macos-universal-app.zip
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-tool-macos-universal
+          path: |
+            dist/recovery-tool-macos-universal.dmg
+            dist/recovery-tool-macos-universal-app.zip
+
+  release:
+    name: Create GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/recovery-tool-windows-x64/recovery-tool.exe
+            artifacts/recovery-tool-macos-universal/recovery-tool-macos-universal.dmg
+            artifacts/recovery-tool-macos-universal/recovery-tool-macos-universal-app.zip
+          body: |
+            ## Downloads
+            - **Download for Windows**: `recovery-tool.exe` (Windows 10/11 64-bit)
+            - **Download for macOS**: `recovery-tool-macos-universal.dmg` (Universal2: Apple Silicon + Intel, macOS 13+)
+
+            Please close your Chromium browsers completely before scanning.
